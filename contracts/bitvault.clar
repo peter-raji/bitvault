@@ -315,3 +315,116 @@
     )
   )
 )
+
+(define-public (update-global-interest)
+  (begin
+    (asserts! (var-get protocol-initialized) ERR-NOT-INITIALIZED)
+    (var-set last-block-interest-calculated stacks-block-height)
+    (ok true)
+  )
+)
+
+;; LENDING & BORROWING OPERATIONS
+
+(define-public (borrow (amount uint))
+  (begin
+    (asserts! (var-get protocol-initialized) ERR-NOT-INITIALIZED)
+    (asserts! (not (var-get protocol-paused)) ERR-PAUSED)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+
+    (update-loan-interest tx-sender)
+
+    (let (
+        (current-collateral (default-to { amount: u0 } (map-get? user-collateral { user: tx-sender })))
+        (current-loan (default-to {
+          borrowed-amount: u0,
+          interest-accumulated: u0,
+          last-interest-block: stacks-block-height,
+          liquidated: false,
+        }
+          (map-get? user-loans { user: tx-sender })
+        ))
+        (price-response (try! (get-sbtc-price)))
+      )
+      (let (
+          (collateral-value (* (get amount current-collateral) price-response))
+          (existing-debt (+ (get borrowed-amount current-loan)
+            (get interest-accumulated current-loan)
+          ))
+          (new-total-debt (+ existing-debt amount))
+          (new-collateral-ratio (if (> new-total-debt u0)
+            (/ (* collateral-value u100) new-total-debt)
+            u0
+          ))
+        )
+        (asserts! (>= new-collateral-ratio (var-get minimum-collateral-ratio))
+          ERR-COLLATERAL-RATIO-TOO-LOW
+        )
+
+        (map-set user-loans { user: tx-sender } {
+          borrowed-amount: (+ (get borrowed-amount current-loan) amount),
+          interest-accumulated: (get interest-accumulated current-loan),
+          last-interest-block: stacks-block-height,
+          liquidated: false,
+        })
+
+        (var-set total-stablecoin-borrowed
+          (+ (var-get total-stablecoin-borrowed) amount)
+        )
+
+        (as-contract (contract-call? (var-get stablecoin-contract) transfer amount tx-sender
+          tx-sender
+        ))
+      )
+    )
+  )
+)
+
+(define-public (repay (amount uint))
+  (begin
+    (asserts! (var-get protocol-initialized) ERR-NOT-INITIALIZED)
+    (asserts! (not (var-get protocol-paused)) ERR-PAUSED)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+
+    (update-loan-interest tx-sender)
+
+    (let ((current-loan (map-get? user-loans { user: tx-sender })))
+      (match current-loan
+        loan (let ((total-debt (+ (get borrowed-amount loan) (get interest-accumulated loan))))
+          (asserts! (<= amount total-debt) ERR-REPAY-EXCEEDS-DEBT)
+
+          (let (
+              (interest-payment (if (< (get interest-accumulated loan) amount)
+                (get interest-accumulated loan)
+                amount
+              ))
+              (principal-payment (- amount interest-payment))
+              (new-interest-accumulated (- (get interest-accumulated loan) interest-payment))
+              (new-borrowed-amount (- (get borrowed-amount loan) principal-payment))
+            )
+            (map-set user-loans { user: tx-sender } {
+              borrowed-amount: new-borrowed-amount,
+              interest-accumulated: new-interest-accumulated,
+              last-interest-block: stacks-block-height,
+              liquidated: false,
+            })
+
+            (var-set total-stablecoin-borrowed
+              (- (var-get total-stablecoin-borrowed) principal-payment)
+            )
+
+            (let (
+                (protocol-fee-amount (/ (* interest-payment (var-get protocol-fee)) u100))
+                (user-transfer-amount (- amount protocol-fee-amount))
+              )
+              (contract-call? (var-get stablecoin-contract) transfer amount
+                tx-sender (as-contract tx-sender)
+              )
+            )
+          )
+        )
+        ERR-LOAN-DOES-NOT-EXIST
+      )
+    )
+  )
+)
