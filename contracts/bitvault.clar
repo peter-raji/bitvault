@@ -428,3 +428,104 @@
     )
   )
 )
+
+;; LIQUIDATION MANAGEMENT SYSTEM
+
+(define-public (check-liquidation (user principal))
+  (begin
+    (asserts! (var-get protocol-initialized) ERR-NOT-INITIALIZED)
+    (asserts! (not (var-get protocol-paused)) ERR-PAUSED)
+
+    (update-loan-interest user)
+
+    (let (
+        (current-collateral (default-to { amount: u0 } (map-get? user-collateral { user: user })))
+        (current-loan (map-get? user-loans { user: user }))
+      )
+      (match current-loan
+        loan (let (
+            (price-response (try! (get-sbtc-price)))
+            (collateral-value (* (get amount current-collateral) price-response))
+            (total-debt (+ (get borrowed-amount loan) (get interest-accumulated loan)))
+            (collateral-ratio (if (> total-debt u0)
+              (/ (* collateral-value u100) total-debt)
+              u0
+            ))
+          )
+          (if (< collateral-ratio (var-get liquidation-threshold))
+            (ok true)
+            (ok false)
+          )
+        )
+        (ok false)
+      )
+    )
+  )
+)
+
+(define-public (liquidate (user principal))
+  (begin
+    (asserts! (var-get protocol-initialized) ERR-NOT-INITIALIZED)
+    (asserts! (not (var-get protocol-paused)) ERR-PAUSED)
+
+    (let ((can-liquidate (try! (check-liquidation user))))
+      (asserts! can-liquidate ERR-NOT-LIQUIDATABLE)
+
+      (let (
+          (current-collateral (default-to { amount: u0 } (map-get? user-collateral { user: user })))
+          (current-loan (unwrap! (map-get? user-loans { user: user }) ERR-LOAN-DOES-NOT-EXIST))
+          (price-response (try! (get-sbtc-price)))
+          (total-debt (+ (get borrowed-amount current-loan)
+            (get interest-accumulated current-loan)
+          ))
+        )
+        (let (
+            (debt-with-penalty (/ (* total-debt (+ u100 (var-get liquidation-penalty))) u100))
+            (collateral-to-liquidate (get amount current-collateral))
+            (collateral-value (* collateral-to-liquidate price-response))
+          )
+          (let ((liquidation-result (as-contract (contract-call? (var-get dex-contract) sell-sbtc
+              collateral-to-liquidate
+            ))))
+            (match liquidation-result
+              stablecoin-amount (let (
+                  (debt-repaid (if (> stablecoin-amount total-debt)
+                    total-debt
+                    stablecoin-amount
+                  ))
+                  (excess-stablecoin (- stablecoin-amount debt-repaid))
+                )
+                (map-set user-loans { user: user } {
+                  borrowed-amount: u0,
+                  interest-accumulated: u0,
+                  last-interest-block: stacks-block-height,
+                  liquidated: true,
+                })
+
+                (map-set user-collateral { user: user } { amount: u0 })
+
+                (var-set total-sbtc-locked
+                  (- (var-get total-sbtc-locked) collateral-to-liquidate)
+                )
+                (var-set total-stablecoin-borrowed
+                  (- (var-get total-stablecoin-borrowed)
+                    (get borrowed-amount current-loan)
+                  ))
+
+                (if (> excess-stablecoin u0)
+                  (as-contract (contract-call? (var-get stablecoin-contract) transfer
+                    excess-stablecoin tx-sender user
+                  ))
+                  true
+                )
+
+                (ok true)
+              )
+              error (err error)
+            )
+          )
+        )
+      )
+    )
+  )
+)
