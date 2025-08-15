@@ -204,3 +204,114 @@
       )))
       (match transfer-result
         success (let (
+            (current-collateral (default-to { amount: u0 }
+              (map-get? user-collateral { user: tx-sender })
+            ))
+            (new-amount (+ (get amount current-collateral) amount))
+          )
+          (map-set user-collateral { user: tx-sender } { amount: new-amount })
+          (var-set total-sbtc-locked (+ (var-get total-sbtc-locked) amount))
+          (ok true)
+        )
+        error (err error)
+      )
+    )
+  )
+)
+
+(define-public (withdraw-collateral (amount uint))
+  (begin
+    (asserts! (var-get protocol-initialized) ERR-NOT-INITIALIZED)
+    (asserts! (not (var-get protocol-paused)) ERR-PAUSED)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+
+    (let (
+        (current-collateral (default-to { amount: u0 } (map-get? user-collateral { user: tx-sender })))
+        (current-loan (default-to {
+          borrowed-amount: u0,
+          interest-accumulated: u0,
+          last-interest-block: u0,
+          liquidated: false,
+        }
+          (map-get? user-loans { user: tx-sender })
+        ))
+      )
+      (asserts! (>= (get amount current-collateral) amount)
+        ERR-INSUFFICIENT-BALANCE
+      )
+
+      (let ((new-collateral-amount (- (get amount current-collateral) amount)))
+        (if (>
+            (+ (get borrowed-amount current-loan)
+              (get interest-accumulated current-loan)
+            )
+            u0
+          )
+          (let (
+              (price-response (try! (get-sbtc-price)))
+              (collateral-value-after-withdrawal (* new-collateral-amount price-response))
+              (total-debt (+ (get borrowed-amount current-loan)
+                (get interest-accumulated current-loan)
+              ))
+              (collateral-ratio (if (> total-debt u0)
+                (/ (* collateral-value-after-withdrawal u100) total-debt)
+                u0
+              ))
+            )
+            (asserts! (>= collateral-ratio (var-get minimum-collateral-ratio))
+              ERR-COLLATERAL-RATIO-TOO-LOW
+            )
+
+            (map-set user-collateral { user: tx-sender } { amount: new-collateral-amount })
+            (var-set total-sbtc-locked (- (var-get total-sbtc-locked) amount))
+
+            (as-contract (contract-call? (var-get sbtc-contract) transfer amount tx-sender
+              tx-sender
+            ))
+          )
+          (begin
+            (map-set user-collateral { user: tx-sender } { amount: new-collateral-amount })
+            (var-set total-sbtc-locked (- (var-get total-sbtc-locked) amount))
+
+            (as-contract (contract-call? (var-get sbtc-contract) transfer amount tx-sender
+              tx-sender
+            ))
+          )
+        )
+      )
+    )
+  )
+)
+
+;; INTEREST CALCULATION ENGINE
+
+(define-private (calculate-interest
+    (principal uint)
+    (interest-rate uint)
+    (blocks uint)
+  )
+  (/ (* (* principal interest-rate) blocks) u100000000)
+)
+
+(define-private (update-loan-interest (user principal))
+  (let ((current-loan (map-get? user-loans { user: user })))
+    (match current-loan
+      loan (let (
+          (blocks-elapsed (- stacks-block-height (get last-interest-block loan)))
+          (new-interest (calculate-interest (get borrowed-amount loan)
+            (var-get interest-rate-per-block) blocks-elapsed
+          ))
+          (updated-interest (+ (get interest-accumulated loan) new-interest))
+        )
+        (map-set user-loans { user: user } {
+          borrowed-amount: (get borrowed-amount loan),
+          interest-accumulated: updated-interest,
+          last-interest-block: stacks-block-height,
+          liquidated: (get liquidated loan),
+        })
+        true
+      )
+      false
+    )
+  )
+)
