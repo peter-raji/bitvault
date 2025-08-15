@@ -102,3 +102,105 @@
     (ok true)
   )
 )
+
+;; ACCESS CONTROL & PERMISSIONS
+
+(define-private (is-authorized)
+  (or
+    (is-eq tx-sender CONTRACT-OWNER)
+    (default-to false
+      (get authorized (map-get? authorized-addresses { address: tx-sender }))
+    )
+  )
+)
+
+(define-public (add-authorized-address (address principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (ok (map-set authorized-addresses { address: address } { authorized: true }))
+  )
+)
+
+(define-public (remove-authorized-address (address principal))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (ok (map-set authorized-addresses { address: address } { authorized: false }))
+  )
+)
+
+;; EMERGENCY CONTROLS
+
+(define-public (pause-protocol)
+  (begin
+    (asserts! (is-authorized) ERR-NOT-AUTHORIZED)
+    (ok (var-set protocol-paused true))
+  )
+)
+
+(define-public (unpause-protocol)
+  (begin
+    (asserts! (is-authorized) ERR-NOT-AUTHORIZED)
+    (ok (var-set protocol-paused false))
+  )
+)
+
+;; PROTOCOL PARAMETER MANAGEMENT
+
+(define-public (update-minimum-collateral-ratio (new-ratio uint))
+  (begin
+    (asserts! (is-authorized) ERR-NOT-AUTHORIZED)
+    (ok (var-set minimum-collateral-ratio new-ratio))
+  )
+)
+
+(define-public (update-liquidation-threshold (new-threshold uint))
+  (begin
+    (asserts! (is-authorized) ERR-NOT-AUTHORIZED)
+    (ok (var-set liquidation-threshold new-threshold))
+  )
+)
+
+(define-public (update-liquidation-penalty (new-penalty uint))
+  (begin
+    (asserts! (is-authorized) ERR-NOT-AUTHORIZED)
+    (ok (var-set liquidation-penalty new-penalty))
+  )
+)
+
+(define-public (update-interest-rate (new-rate uint))
+  (begin
+    (asserts! (is-authorized) ERR-NOT-AUTHORIZED)
+    (try! (update-global-interest))
+    (ok (var-set interest-rate-per-block new-rate))
+  )
+)
+
+(define-public (update-protocol-fee (new-fee uint))
+  (begin
+    (asserts! (is-authorized) ERR-NOT-AUTHORIZED)
+    (ok (var-set protocol-fee new-fee))
+  )
+)
+
+;; ORACLE PRICE FEED INTEGRATION
+
+(define-read-only (get-sbtc-price)
+  ;; For now, return a mock price - in production, this would integrate with actual oracle
+  ;; The oracle integration would need to be implemented based on the specific oracle contract
+  (ok u50000)
+  ;; Mock BTC price of $50,000
+)
+
+;; COLLATERAL MANAGEMENT SYSTEM
+
+(define-public (deposit-collateral (amount uint))
+  (begin
+    (asserts! (var-get protocol-initialized) ERR-NOT-INITIALIZED)
+    (asserts! (not (var-get protocol-paused)) ERR-PAUSED)
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+
+    (let ((transfer-result (contract-call? (var-get sbtc-contract) transfer amount tx-sender
+        (as-contract tx-sender)
+      )))
+      (match transfer-result
+        success (let (
